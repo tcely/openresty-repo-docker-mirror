@@ -2,8 +2,10 @@ name: Publish openresty trixie apt repository
 
 on:
   workflow_run:
-    workflows: ["Weekly Release"]
-    types: [completed]
+    workflows:
+      - Weekly Release
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       tag:
@@ -22,7 +24,11 @@ concurrency:
 
 jobs:
   resolve-tag:
-    if: ${{ 'workflow_dispatch' == github.event_name || 'success' == github.event.workflow_run.conclusion }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.name == 'Weekly Release' &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch
     runs-on: ubuntu-slim
     outputs:
       tag: ${{ steps.set-tag.outputs.tag }}
