@@ -1,0 +1,234 @@
+name: Publish openresty trixie apt repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        default: ""
+        description: "Release tag of tcely/openresty-repo-docker-mirror"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  resolve-tag:
+    runs-on: ubuntu-slim
+    outputs:
+      tag: ${{ steps.set-tag.outputs.tag }}
+    env:
+      MIRROR_REPO: tcely/openresty-repo-docker-mirror
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: set-tag
+        shell: 'bash'
+        run: |
+          if [ -z "${TAG}" ]; then
+            TAG=$(gh release view --repo "${MIRROR_REPO}" --json tagName -q .tagName)
+          fi
+          echo "Setting release tag: ${TAG}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+  build:
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    env:
+      MIRROR_REPO: tcely/openresty-repo-docker-mirror
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve-tag.outputs.tag }}
+      SUITE: trixie
+      ARTIFACT: openresty-trixie-repo-amd64-${{ needs.resolve-tag.outputs.tag }}
+    steps:
+      - name: Install tools
+        shell: 'bash'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd
+
+      - name: Download release assets
+        shell: 'bash'
+        run: |
+          mkdir -p downloaded
+          gh release download "${TAG}" --repo "${MIRROR_REPO}" --dir downloaded \
+            --pattern "${ARTIFACT}.tar.zst" \
+            --pattern "${ARTIFACT}.tar.zst.sha256" \
+            --pattern "${ARTIFACT}.tar.zst.sha256.asc" \
+            --pattern "${ARTIFACT}.tar.sha256" \
+            --pattern "${ARTIFACT}.tar.sha256.asc" \
+            --pattern 'openresty-mirror.asc'
+          gh release verify-asset "${TAG}" --repo "${MIRROR_REPO}" \
+            'downloaded/openresty-mirror.asc'
+
+      - name: Verify upstream signatures and checksums
+        shell: 'bash'
+        run: |
+          set -eu
+          cd downloaded
+          export GNUPGHOME="$(mktemp -d)/verify-gnupg"
+          install -d -m 00700 "${GNUPGHOME}"
+          gpg --batch --import openresty-mirror.asc
+
+          gpg --batch --verify "${ARTIFACT}.tar.zst.sha256.asc" "${ARTIFACT}.tar.zst.sha256"
+          sha256sum -c "${ARTIFACT}.tar.zst.sha256"
+
+          zstd -d -f "${ARTIFACT}.tar.zst" -o "${ARTIFACT}.tar"
+
+          gpg --batch --verify "${ARTIFACT}.tar.sha256.asc" "${ARTIFACT}.tar.sha256"
+          sha256sum -c "${ARTIFACT}.tar.sha256"
+
+          rm -rf "$(dirname "${GNUPGHOME}")"
+
+      - name: Load image and extract repository
+        shell: 'bash'
+        run: |
+          set -eu
+          cd downloaded
+          python3 - "${ARTIFACT}.tar" <<'PY3'
+          import subprocess, sys
+
+          archive = sys.argv[1]
+          loaded = subprocess.run(
+              ["docker", "load", "-i", archive],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          print(loaded, end="")
+
+          refs = []
+          for line in loaded.splitlines():
+              if line.startswith("Loaded image: "):
+                  refs.append(line.removeprefix("Loaded image: "))
+              elif line.startswith("Loaded image ID: "):
+                  refs.append(line.removeprefix("Loaded image ID: "))
+
+          if len(refs) != 1:
+              sys.exit(f"Expected exactly one image in the archive, found {len(refs)}")
+          ref = refs[0]
+
+          cid = subprocess.run(
+              ["docker", "create", ref],
+              check=True, capture_output=True, text=True,
+          ).stdout.strip()
+          try:
+              subprocess.run(["docker", "cp", f"{cid}:/srv/repo", "./repo"], check=True)
+          finally:
+              subprocess.run(["docker", "rm", cid], check=True)
+
+          subprocess.run(["rm", "-f", archive], check=True)
+          PY3
+
+      - name: Remove .deb files for outdated versions
+        shell: 'bash'
+        run: |
+          set -e
+          cd downloaded
+          python3 - <<'PY3'
+          import glob, os, subprocess, sys
+
+          root = "repo"
+          suite = os.getenv("SUITE", "")
+          if not suite:
+              sys.exit("SUITE not found in environment variables.")
+          dists = os.path.join(root, "dists", suite)
+
+          def field(stanza, name):
+              for line in stanza.splitlines():
+                  if line.startswith(name + ":"):
+                      return line.split(":", 1)[1].strip()
+              return ""
+
+          def newer(a, b):
+              return subprocess.run(
+                  ["dpkg", "--compare-versions", a, "gt", b]
+              ).returncode == 0
+
+          indexes = sorted(glob.glob(
+              os.path.join(dists, "**", "binary-*", "Packages"), recursive=True))
+          if not indexes:
+              sys.exit("No binary Packages indexes found")
+
+          # Read the index files only; they are not modified
+          entries = []
+          for path in indexes:
+              with open(path, encoding="utf-8") as f:
+                  for stanza in f.read().split("\n\n"):
+                      if stanza.strip():
+                          entries.append((stanza,
+                                          field(stanza, "Package"),
+                                          field(stanza, "Architecture"),
+                                          field(stanza, "Version"),
+                                          field(stanza, "Filename")))
+
+          # Latest version per (package, architecture)
+          latest = {}
+          for _, pkg, arch, ver, _ in entries:
+              key = (pkg, arch)
+              if key not in latest or newer(ver, latest[key]):
+                  latest[key] = ver
+
+          keep = set()
+          for _, pkg, arch, ver, fname in entries:
+              if ver == latest[(pkg, arch)]:
+                  keep.add(os.path.normpath(os.path.join(root, fname)))
+
+          removed = 0
+          for deb in glob.glob(os.path.join(root, "pool", "**", "*.deb"), recursive=True):
+              if os.path.normpath(deb) not in keep:
+                  os.remove(deb)
+                  removed += 1
+
+          print(f"Kept {len(keep)} .deb files, removed {removed} outdated files")
+          PY3
+
+      - name: Assemble site
+        shell: 'bash'
+        run: |
+          set -e
+          mv downloaded/repo site
+          cp downloaded/openresty-mirror.asc site/repo-signing-key.asc
+          touch site/.nojekyll
+
+      - name: End-to-end apt test
+        shell: 'bash'
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
+          server="${!}"
+          trap 'kill ${server}' EXIT
+          sleep 1
+
+          docker run --rm --network host \
+            -v "${PWD}/site/repo-signing-key.asc:/tmp/key.asc:ro" \
+            debian:trixie-slim bash -eux -c '
+              install -d /etc/apt/keyrings
+              install -m 00444 /tmp/key.asc /etc/apt/keyrings/openresty.asc
+              rm -f /etc/apt/sources.list.d/debian.sources
+              echo "deb [signed-by=/etc/apt/keyrings/openresty.asc] http://127.0.0.1:8080/ trixie openresty" \
+                > /etc/apt/sources.list.d/openresty.list
+              apt-get update
+              test "$(apt-cache dumpavail | grep -c "^Package:")" -gt 0
+            '
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
