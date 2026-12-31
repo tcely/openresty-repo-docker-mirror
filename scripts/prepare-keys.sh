@@ -38,6 +38,9 @@ test -s "${OUT_DIR}/openresty-mirror.asc"
 
 # Fetch the current upstream OpenResty public key.
 BASE_URL='https://openresty.org'
+KEY_PATH='/package/pubkey2.gpg'
+curl --retry 7 -fsSL "${BASE_URL}${KEY_PATH}" -o "${OUT_DIR}/openresty-upstream2.asc"
+test -s "${OUT_DIR}/openresty-upstream2.asc"
 KEY_PATH='/package/pubkey.gpg'
 curl --retry 7 -fsSL "${BASE_URL}${KEY_PATH}" -o "${OUT_DIR}/openresty-upstream.asc"
 test -s "${OUT_DIR}/openresty-upstream.asc"
@@ -47,7 +50,7 @@ test -s "${OUT_DIR}/openresty-upstream.asc"
     printf '# OpenResty Mirror Public Key (%s)\n' "${RELEASE_TAG}"
     cat "${OUT_DIR}/openresty-mirror.asc"
     printf '\n# Upstream OpenResty Public Key\n'
-    cat "${OUT_DIR}/openresty-upstream.asc"
+    cat "${OUT_DIR}/openresty-upstream.asc" "${OUT_DIR}/openresty-upstream2.asc"
 } > "${WORK_DIR}/combined-keys.txt"
 
 gpg --batch --yes --clearsign \
